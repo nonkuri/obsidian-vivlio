@@ -5,6 +5,7 @@ import type { BuildContext } from "../src/build/context";
 import { Workspace } from "../src/build/workspace";
 import { renderPdf } from "../src/export/pdf";
 import { remote, remoteApi } from "../src/util/electron";
+import { logHistory } from "../src/util/log";
 
 const workspaceBase = "http://127.0.0.1:1234/w/book/";
 const viewerUrl = "http://127.0.0.1:1234/viewer/index.html#src=" + workspaceBase + "publication.json";
@@ -17,19 +18,18 @@ function fixture() {
   } as unknown as BuildContext;
   const events: string[] = [];
   const modules = new Map<string, unknown>([["electron", {}]]);
-  const bridge = {
-    webContents: { fromId: () => ({
-      debugger: {
-        isAttached: () => events.includes("attach"),
-        attach: () => events.push("attach"),
-        detach: () => events.push("detach"),
-        sendCommand: async (_method: string, options: { media: string }) => {
-          await Promise.resolve();
-          events.push(options.media);
-        },
+  const target = {
+    debugger: {
+      isAttached: () => events.includes("attach"),
+      attach: () => events.push("attach"),
+      detach: () => events.push("detach"),
+      sendCommand: async (_method: string, options: { media: string }) => {
+        await Promise.resolve();
+        events.push(options.media);
       },
-    }) },
+    },
   };
+  const bridge = { webContents: { fromId: () => target } };
   class Guest extends EventTarget {
     isConnected = false;
     private url = "";
@@ -105,6 +105,27 @@ void test("a remote module with disabled APIs is treated as unavailable", () => 
   assert.equal(remoteApi("webContents"), null);
 });
 
+void test("a throwing electron.remote getter still allows the separate module", () => {
+  const { modules, bridge } = fixture();
+  modules.set("electron", { get remote() { throw new Error("remote unavailable"); } });
+  modules.set("@electron/remote", bridge);
+  assert.equal(remote(), bridge);
+  assert.equal(remoteApi("webContents"), bridge.webContents);
+});
+
+void test("a missing or disabled built-in API falls back independently", () => {
+  const { modules, bridge } = fixture();
+  modules.set("@electron/remote", bridge);
+  const dialog = {};
+  modules.set("electron", { remote: { dialog } });
+  assert.equal(remoteApi("dialog"), dialog);
+  assert.equal(remoteApi("webContents"), bridge.webContents);
+  modules.set("electron", { remote: {
+    get webContents() { throw new Error("webContents unavailable"); },
+  } });
+  assert.equal(remoteApi("webContents"), bridge.webContents);
+});
+
 void test("the built-in remote takes precedence and loading can be cancelled", async () => {
   const legacy = fixture();
   legacy.modules.set("electron", { remote: legacy.bridge });
@@ -130,4 +151,52 @@ void test("a silent webview times out and is removed", async () => {
   silent.context.settings.printTimeoutMs = 10;
   await assert.rejects(renderPdf(silent.context, viewerUrl), /timed out waiting for dom-ready/);
   assert.equal(silent.guest.isConnected, false);
+});
+
+void test("cancelling during print emulation detaches without a warning or error log", async () => {
+  const { context, bridge, modules, events, controller } = fixture();
+  modules.set("@electron/remote", bridge);
+  const before = logHistory().length;
+  bridge.webContents.fromId().debugger.sendCommand = async () => {
+    controller.abort();
+    throw new Error("guest destroyed");
+  };
+  await assert.rejects(renderPdf(context, viewerUrl), { name: "AbortError" });
+  assert.deepEqual(events, ["bootstrap", "attach", "detach"]);
+  assert.deepEqual(context.warnings, []);
+  assert.ok(!logHistory().slice(before).some(line => line.includes("ERROR")));
+});
+
+void test("guest destruction while waiting for images preserves cancellation", async () => {
+  const { context, guest, controller, events } = fixture();
+  guest.executeJavaScript = async (code) => {
+    if (code.includes("readyState")) return "complete";
+    controller.abort();
+    throw new Error("guest destroyed");
+  };
+  await assert.rejects(renderPdf(context, viewerUrl), { name: "AbortError" });
+  assert.equal(guest.isConnected, false);
+  assert.ok(!events.includes("pdf"));
+});
+
+void test("an image check failure without cancellation still fails the export", async () => {
+  const { context, guest } = fixture();
+  guest.executeJavaScript = async (code) => {
+    if (code.includes("readyState")) return "complete";
+    throw new Error("image check failed");
+  };
+  await assert.rejects(renderPdf(context, viewerUrl), /image check failed/);
+});
+
+void test("a typesetting timeout includes subframe failures before dom-ready", async () => {
+  const { context, guest } = fixture();
+  context.settings.printTimeoutMs = 10;
+  guest.navigate = () => {
+    guest.dispatchEvent(Object.assign(new Event("did-fail-load"), {
+      isMainFrame: false, errorCode: -105, errorDescription: "ERR_NAME_NOT_RESOLVED",
+    }));
+    guest.dispatchEvent(new Event("dom-ready"));
+  };
+  guest.executeJavaScript = async () => "loading";
+  await assert.rejects(renderPdf(context, viewerUrl), /typesetter did not finish.*ERR_NAME_NOT_RESOLVED/);
 });

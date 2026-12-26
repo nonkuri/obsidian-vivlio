@@ -55,8 +55,23 @@ function check(label: string, ok: boolean, detail?: string): void {
   checks.push({ label, ok, detail });
 }
 
-async function main(): Promise<void> {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vivlio-server-"));
+/** Model /tmp -> /private/tmp where directory links are supported. */
+function linkDirectories(vault: string, outside: string): boolean {
+  const type = process.platform === "win32" ? "junction" : "dir";
+  try {
+    fs.symlinkSync(vault, `${vault}-link`, type);
+    fs.symlinkSync(outside, `${outside}-link`, type);
+    fs.symlinkSync(outside, path.join(vault, "escape"), type);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!code || !["EPERM", "EACCES", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"].includes(code)) throw error;
+    process.stdout.write(`SKIP directory link checks (${code})\n`);
+    return false;
+  }
+}
+
+async function checkServer(server: PreviewServer, root: string): Promise<string> {
   const vault = path.join(root, "vault");
   fs.mkdirSync(vault);
   fs.writeFileSync(path.join(vault, "note.md"), "hello vault");
@@ -67,17 +82,9 @@ async function main(): Promise<void> {
   fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside, "secret.txt"), "should never be served");
 
-  // Model /tmp -> /private/tmp even on systems with a physical temp directory.
-  // Directory junctions need no special privileges on Windows.
-  const linkType = process.platform === "win32" ? "junction" : "dir";
-  const vaultLink = path.join(root, "vault-link");
-  const outsideLink = path.join(root, "outside-link");
-  fs.symlinkSync(vault, vaultLink, linkType);
-  fs.symlinkSync(outside, outsideLink, linkType);
-  fs.symlinkSync(outside, path.join(vault, "escape"), linkType);
-
-  const server = new PreviewServer();
-  await server.start({ vaultRoot: vaultLink });
+  const linked = linkDirectories(vault, outside);
+  const outsideRoot = linked ? `${outside}-link` : outside;
+  await server.start({ vaultRoot: linked ? `${vault}-link` : vault });
 
   const workspace = new Workspace("book");
   workspace.putText("index.html", "<p>generated</p>");
@@ -95,9 +102,11 @@ async function main(): Promise<void> {
   );
 
   const vaultFile = await get(`${base}/vault/sub/fig.txt`);
-  check("serves a file under a linked vault root", vaultFile.body === "figure", vaultFile.body);
-  const linkedEscape = await get(`${base}/vault/escape/secret.txt`);
-  check("refuses a link out of the vault", linkedEscape.status === 404);
+  check("serves a vault file", vaultFile.body === "figure", vaultFile.body);
+  if (linked) {
+    const linkedEscape = await get(`${base}/vault/escape/secret.txt`);
+    check("refuses a link out of the vault", linkedEscape.status === 404);
+  }
 
   const badToken = await get(
     `http://127.0.0.1:${port}/s/${"0".repeat(32)}/vault/note.md`,
@@ -123,7 +132,7 @@ async function main(): Promise<void> {
   workspace.addAsset({
     publicPath: "assets/secret.txt",
     kind: "absolute",
-    absolutePath: path.join(outsideLink, "secret.txt"),
+    absolutePath: path.join(outsideRoot, "secret.txt"),
     mime: "text/plain",
     label: "secret",
   });
@@ -131,23 +140,25 @@ async function main(): Promise<void> {
   check("unlisted outside root is refused", denied.status === 404, String(denied.status));
 
   workspace.extraRoots.add(path.join(root, "missing"));
-  workspace.extraRoots.add(outsideLink);
+  workspace.extraRoots.add(outsideRoot);
   const allowed = await get(`${base}/w/book/assets/secret.txt`);
   check(
-    "explicitly allowed linked root is served",
+    "explicitly allowed root is served",
     allowed.body === "should never be served",
     `${allowed.status} ${allowed.body}`,
   );
-  check("workspace roots do not extend the vault", (await get(`${base}/vault/escape/secret.txt`)).status === 404);
+  if (linked) {
+    check("workspace roots do not extend the vault", (await get(`${base}/vault/escape/secret.txt`)).status === 404);
+  }
   workspace.addAsset({
     publicPath: "assets/escape.txt",
     kind: "vault",
-    vaultPath: "escape/secret.txt",
+    vaultPath: linked ? "escape/secret.txt" : "../outside/secret.txt",
     mime: "text/plain",
     label: "escape",
   });
   const escapedAsset = await get(`${base}/w/book/assets/escape.txt`);
-  check("a vault asset cannot follow a link into a font root", escapedAsset.status === 404);
+  check("a vault asset cannot escape into a font root", escapedAsset.status === 404);
 
   // The viewer resolves `src` as written: a percent-encoded URL becomes a
   // relative path under the viewer's own directory, 404s, and leaves the
@@ -230,8 +241,22 @@ async function main(): Promise<void> {
     viewerPage.body.lastIndexOf(POSITION_MESSAGE) < viewerPage.body.lastIndexOf("</body>"),
   );
 
-  await server.stop();
-  fs.rmSync(root, { recursive: true, force: true });
+  return base;
+}
+
+async function main(): Promise<void> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vivlio-server-"));
+  const server = new PreviewServer();
+  let base: string;
+  try {
+    base = await checkServer(server, root);
+  } finally {
+    try {
+      await server.stop();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
   const afterStop = await get(`${base}/w/book/index.html`).catch(() => null);
   check("nothing is listening after stop", afterStop === null);
 

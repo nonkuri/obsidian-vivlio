@@ -26,6 +26,8 @@ CSSのリンク先で **Raw** を開き、内容を `.css` ファイルとして
 
 まず付属の原稿でプレビュー・出力を確認し、その後、自分の原稿へ差し替えてください。配置先やフォルダ名の条件は各サンプルの使い方に従います。完成PDFはZIP内の組見本で確認できます。EPUBはリフロー型のため、PDFと同じ改ページ・配置にはなりません。
 
+画像付きのサンプルで PDF 書き出しが止まる場合は、Vivlio を 0.18.4 以降に更新して同じ原稿で再試行してください。[タイムアウト時の確認事項](../manual/07-export-and-troubleshooting.md#pdf-生成がタイムアウトする)も参照できます。
+
 | サンプル | 試せること | テーマ・追加CSS | バージョン | 使い方・ダウンロード |
 |---|---|---|---|---|
 | 縦書き印刷用マガジン「余白通信」 | 右綴じ・縦三段、冒頭図版、コラム、3mm塗り足し。原稿2本・SVG4点・4ページPDF | Vault内の独立CSSを同梱 | 0.17.4以降（相対テーマ指定） | [使い方](css/vertical-magazine/README.md) / [一式ZIP](https://raw.githubusercontent.com/nonkuri/obsidian-vivlio/0.17.4/sample/downloads/vivlio-sample-vertical-magazine-0.17.4.zip) / [SHA-256](https://raw.githubusercontent.com/nonkuri/obsidian-vivlio/0.17.4/sample/downloads/vivlio-sample-vertical-magazine-0.17.4.zip.sha256) |

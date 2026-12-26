@@ -64,22 +64,26 @@ export async function renderPdf(
   };
   signal?.addEventListener("abort", abortListener, { once: true });
 
+  // Subframes can fail before the viewer's first dom-ready.
+  const failures: string[] = [];
+  const recordFailure = (event: LoadFailureEvent) => {
+    const message = loadFailure(event);
+    if (message) failures.push(message);
+  };
+  webview.addEventListener("did-fail-load", recordFailure);
+
   try {
     options.onProgress?.("loading");
     debuggerHandle = await emulatePrintMedia(context, webview);
     await loadPage(webview, viewerUrl, context);
     log.debug("viewer loaded");
 
-    const failures: string[] = [];
-    webview.addEventListener("did-fail-load", (event) => {
-      const message = loadFailure(event);
-      if (message) failures.push(message);
-    });
     options.onProgress?.("typesetting");
     await waitForViewer(webview, context.settings.printTimeoutMs, signal, failures);
 
     options.onProgress?.("images");
     await waitForImages(webview, context);
+    throwIfAborted(signal);
 
     const toc = (await webview
       .executeJavaScript("JSON.parse(JSON.stringify(window.coreViewer.getTOC() || []))")
@@ -98,6 +102,7 @@ export async function renderPdf(
       generateTaggedPDF: context.settings.taggedPdf,
       generateDocumentOutline: false,
     });
+    throwIfAborted(signal);
     log.debug(`printed ${pdf.byteLength} bytes`);
 
     return {
@@ -108,8 +113,14 @@ export async function renderPdf(
       pageClasses: layout.pageClasses,
       pageNumbers: layout.pageNumbers,
     };
+  } catch (error) {
+    // Removing the guest on abort can reject an in-flight Electron call
+    // with an ordinary "guest destroyed" error, including during image checks.
+    throwIfAborted(signal);
+    throw error;
   } finally {
     signal?.removeEventListener("abort", abortListener);
+    webview.removeEventListener("did-fail-load", recordFailure);
     detach(debuggerHandle);
     webview.remove();
   }
@@ -231,6 +242,7 @@ async function emulatePrintMedia(
     return attached;
   } catch (error) {
     detach(attached);
+    throwIfAborted(context.signal);
     log.error("could not emulate print media", error);
     warnScreenStyles(context);
     return null;

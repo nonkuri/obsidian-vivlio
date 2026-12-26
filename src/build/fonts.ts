@@ -1,4 +1,5 @@
 import { normalizePath } from "obsidian";
+import { dirname } from "path";
 import { warn, type BuildContext } from "./context";
 import type { EmbedFont } from "../config/types";
 import { assetFileName, normalizeAbsolute, sha1, mimeType, extname } from "../util/paths";
@@ -188,8 +189,7 @@ function resolveFontUrl(context: BuildContext, font: EmbedFont): string | null {
 
   // Serving a path outside the vault needs an explicit root (SPEC 5.12).
   const absolute = normalizeAbsolute(font.src);
-  const root = absolute.slice(0, absolute.lastIndexOf("/"));
-  context.workspace.extraRoots.add(root);
+  context.workspace.extraRoots.add(dirname(absolute));
   const asset = context.workspace.addAsset({
     publicPath: `assets/${sha1(absolute).slice(0, 8)}-${assetFileName(
       font.src.split(/[\\/]/).pop() ?? "font",

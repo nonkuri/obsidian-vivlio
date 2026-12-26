@@ -1,6 +1,6 @@
 # Vivlio
 
-New in 0.18.3: Japanese books preserve ordinary line breaks by default. Multiline comments, extra breaks at the start of callouts, and Japanese indentation after line breaks are also fixed. [Release notes and migration](docs/releases/0.18.3.md)
+**0.18.4** fixes PDF exports that stall during startup or image processing. It also restores access to images and fonts when the vault or font directory is a symbolic link. [Release notes](docs/releases/0.18.4.md)
 
 **English** | [日本語](README.ja.md)
 

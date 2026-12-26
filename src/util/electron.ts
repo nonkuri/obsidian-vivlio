@@ -53,26 +53,31 @@ export function electron(): ElectronModule | null {
   }
 }
 
-export function remote(): ElectronRemote | null {
-  try {
-    // Newer hosts may expose the separate module instead of electron.remote.
-    return (
-      electron()?.remote ??
-      (window.require?.("@electron/remote") as ElectronRemote | undefined) ??
-      null
-    );
-  } catch {
-    return null;
+/** Either the bridge itself or an individual API getter can be unavailable. */
+function readRemote<T>(select: (bridge: ElectronRemote) => T): T | null {
+  const sources = [
+    () => electron()?.remote,
+    () => window.require?.("@electron/remote") as ElectronRemote | undefined,
+  ];
+  for (const load of sources) {
+    try {
+      const bridge = load();
+      if (!bridge) continue;
+      const value = select(bridge);
+      if (value != null) return value;
+    } catch {
+      // An exception from one source must not prevent trying the next.
+    }
   }
+  return null;
 }
 
-/** The module can load even when the host denies access to a particular API. */
+export function remote(): ElectronRemote | null {
+  return readRemote((bridge) => bridge);
+}
+
 export function remoteApi<K extends keyof ElectronRemote>(name: K): ElectronRemote[K] | null {
-  try {
-    return remote()?.[name] ?? null;
-  } catch {
-    return null;
-  }
+  return readRemote((bridge) => bridge[name]);
 }
 
 export async function showSaveDialog(options: {
