@@ -197,6 +197,11 @@ CLI を外部コマンドとして呼ぶ経路を残す**（Phase 3・オプト�
 | Obsidian のテーマ CSS がプレビューに漏れる | iframe/webview で完全に隔離されるので問題なし |
 | 大きな本のライブプレビューが重い | デバウンス（600ms）＋ `renderAllPages: false` ＋章単位の差分再組版 |
 
+PDF 書き出しでは、`electron.remote`、`@electron/remote` の順で `webContents` を探す。
+利用できる場合はワークスペース内の小さな HTML を先に開き、印刷用メディアに切り替えてから
+ビューアを読み込む。初期画面の `about:blank` では `dom-ready` が届かない場合があるため。
+利用できない場合は警告を記録して直接ビューアを開く。
+
 ---
 
 ## 4. アーキテクチャ
@@ -1047,11 +1052,9 @@ VFM が担当する部分で、frontmatter の `vfm:` にそのまま流せる�
 
 - `<figure>` は `break-inside: avoid` でページまたぎを回避（テーマ側で指定）
 - **CSS Page Floats が使える**。`figure { float-reference: page; float: block-start; }` で天付き・地付きの回り込み図版になる。**これは Chromium 単体では出せない**（Vivliostyle 独自実装）
-- **画像の読み込み完了前にページ分割が確定すると紙面が崩れる。** vivliostyle-cli は `waitForNetworkIdle()` → `readyState === 'complete'` の順で待っている。自前実装でも PDF 化の直前に全 `<img>` の `decode()` 完了を待つ:
-  ```ts
-  await Promise.all([...doc.images].map(img => img.decode().catch(() => {})));
-  ```
-  ローカル HTTP 配信なので実測では一瞬だが、外部 URL 画像があると効いてくる
+- **PDF 化の直前に、組版済みのページ内の画像が読み込みを終えるまで待つ。**
+  読み込み待ちの上限は `printTimeoutMs`。非表示の webview では読み込み済みの PNG でも
+  `decode()` が完了しない場合があるため、読み込み後のデコード待ちは全画像合わせて最大 250 ms とする。
 - **intrinsic size は組版前に読んである**（`build/imageSizes.ts` → (3)）。**ただし `width` /
   `height` 属性はまだ埋めていない。** 属性が入ればアスペクト比が画像の到着前に確定し、
   レイアウトが 1 パスで決まる。読む処理はもうあるので、残っているのは属性を書くところだけ

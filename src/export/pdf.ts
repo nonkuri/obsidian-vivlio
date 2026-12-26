@@ -1,6 +1,6 @@
 import type { BuildContext } from "../build/context";
 import { warn } from "../build/context";
-import { remote, type RemoteWebContentsInstance } from "../util/electron";
+import { remoteApi, type RemoteWebContentsInstance } from "../util/electron";
 import { AbortError, isAbortError, throwIfAborted, waitUntil } from "../util/async";
 import { log } from "../util/log";
 
@@ -29,14 +29,9 @@ export type PageClass = "cover" | "cover-verso" | "back-cover" | "front" | "body
 interface WebviewTag extends HTMLElement {
   src: string;
   nodeintegration: boolean;
-  disablewebsecurity: boolean;
-  useragent: string;
-  allowpopups: boolean;
   getWebContentsId(): number;
-  loadURL(url: string): Promise<void>;
   executeJavaScript(code: string): Promise<unknown>;
   printToPDF(options: Record<string, unknown>): Promise<Uint8Array>;
-  reload(): void;
 }
 
 /**
@@ -53,6 +48,7 @@ export async function renderPdf(
   options: { onProgress?: (message: string) => void } = {},
 ): Promise<RenderResult> {
   const signal = context.signal;
+  throwIfAborted(signal);
   // `createEl` types only HTML tags, and `<webview>` is Electron's, not one
   // of them (see the exception in eslint.config.mjs).
   const webview = document.createElement("webview") as WebviewTag;
@@ -62,51 +58,35 @@ export async function renderPdf(
   // `electron.remote` is unavailable, and it is set before the first load,
   // which is the only time web preferences are read.
   webview.setAttribute("webpreferences", "backgroundThrottling=false");
-  webview.src = "about:blank";
-
-  // The listener goes on before the element is attached, because attaching is
-  // what starts the load: registering afterwards can miss `dom-ready`.
-  const firstReady = once(webview, "dom-ready", context.settings.printTimeoutMs, signal);
-  const failures: string[] = [];
-  webview.addEventListener("did-fail-load", (event) => {
-    const detail = event as unknown as { errorCode?: number; errorDescription?: string };
-    // -3 is ABORTED, which a normal in-page navigation also reports.
-    if (detail.errorCode === -3) return;
-    failures.push(`${detail.errorDescription ?? "load failed"} (${detail.errorCode})`);
-  });
-  document.body.appendChild(webview);
-
+  let debuggerHandle: RemoteWebContentsInstance | null = null;
   const abortListener = () => {
     webview.remove();
   };
   signal?.addEventListener("abort", abortListener, { once: true });
 
   try {
-    await firstReady;
-    throwIfAborted(signal);
-    log.debug("print webview ready");
-
-    // Vivliostyle evaluates media queries while laying out, so the media type
-    // has to be `print` before the document loads (SPEC 3.5).
-    const debuggerHandle = await emulatePrintMedia(context, webview);
-
     options.onProgress?.("loading");
-    const ready = once(webview, "dom-ready", context.settings.printTimeoutMs, signal);
-    await webview.loadURL(viewerUrl);
-    await ready;
+    debuggerHandle = await emulatePrintMedia(context, webview);
+    await loadPage(webview, viewerUrl, context);
     log.debug("viewer loaded");
 
+    const failures: string[] = [];
+    webview.addEventListener("did-fail-load", (event) => {
+      const message = loadFailure(event);
+      if (message) failures.push(message);
+    });
     options.onProgress?.("typesetting");
     await waitForViewer(webview, context.settings.printTimeoutMs, signal, failures);
 
     options.onProgress?.("images");
-    await waitForImages(webview);
+    await waitForImages(webview, context);
 
     const toc = (await webview
       .executeJavaScript("JSON.parse(JSON.stringify(window.coreViewer.getTOC() || []))")
       .catch(() => [])) as ViewerTocItem[];
     const layout = await readLayout(webview, context);
 
+    throwIfAborted(signal);
     options.onProgress?.("printing");
     // `margins` takes inches, and the key is `margins` - the older
     // `margin: { marginType }` form is silently ignored, which leaves the
@@ -120,7 +100,6 @@ export async function renderPdf(
     });
     log.debug(`printed ${pdf.byteLength} bytes`);
 
-    detach(debuggerHandle);
     return {
       pdf,
       toc,
@@ -131,6 +110,7 @@ export async function renderPdf(
     };
   } finally {
     signal?.removeEventListener("abort", abortListener);
+    detach(debuggerHandle);
     webview.remove();
   }
 }
@@ -219,17 +199,23 @@ async function emulatePrintMedia(
   context: BuildContext,
   webview: WebviewTag,
 ): Promise<RemoteWebContentsInstance | null> {
-  const webContents = remote()?.webContents;
+  const webContents = remoteApi("webContents");
   if (!webContents) {
-    warn(context, {
-      kind: "unsupported",
-      message: "could not switch to print media; screen styles may leak into the PDF",
-    });
+    warnScreenStyles(context);
     return null;
   }
+
+  // A fresh guest may never emit dom-ready for about:blank. Load a real
+  // local document so we can set print media before Vivliostyle starts
+  // evaluating media queries (SPEC 3.5).
+  context.workspace.putText("print.html", "<!doctype html><title>Vivlio</title>");
+  await loadPage(webview, `${context.workspaceBase}print.html`, context);
+  throwIfAborted(context.signal);
+
+  let attached: RemoteWebContentsInstance | null = null;
   try {
     const target = webContents.fromId(webview.getWebContentsId());
-    if (!target) return null;
+    if (!target) throw new Error("print webview unavailable");
 
     // Vivliostyle lays out across `setTimeout` callbacks, and Chromium clamps
     // timers to about one a second in a page it considers hidden - which a
@@ -237,17 +223,25 @@ async function emulatePrintMedia(
     // finishes composing.
     target.setBackgroundThrottling?.(false);
 
-    if (!target.debugger.isAttached()) target.debugger.attach("1.3");
+    if (!target.debugger.isAttached()) {
+      target.debugger.attach("1.3");
+      attached = target;
+    }
     await target.debugger.sendCommand("Emulation.setEmulatedMedia", { media: "print" });
-    return target;
+    return attached;
   } catch (error) {
+    detach(attached);
     log.error("could not emulate print media", error);
-    warn(context, {
-      kind: "unsupported",
-      message: "could not switch to print media; screen styles may leak into the PDF",
-    });
+    warnScreenStyles(context);
     return null;
   }
+}
+
+function warnScreenStyles(context: BuildContext): void {
+  warn(context, {
+    kind: "unsupported",
+    message: "could not switch to print media; screen styles may leak into the PDF",
+  });
 }
 
 function detach(handle: RemoteWebContentsInstance | null): void {
@@ -291,39 +285,61 @@ async function waitForViewer(
   }
 }
 
-/**
- * Let every image finish decoding before printing.
- *
- * Page breaks are decided from the laid-out boxes; an image that arrives after
- * the split lands on the wrong page (SPEC 5.8(5)).
- */
-async function waitForImages(webview: WebviewTag): Promise<void> {
-  await webview
-    .executeJavaScript(
-      `(async () => {
-         const images = Array.from(document.images || []);
-         await Promise.all(images.map((image) => image.decode().catch(() => {})));
-         return true;
-       })()`,
-    )
-    .catch(() => undefined);
+/** Wait for all page images to load, excluding the viewer's own controls. */
+async function waitForImages(webview: WebviewTag, context: BuildContext): Promise<void> {
+  // In an off-screen guest, decode() can wait indefinitely for a paint even
+  // for fully loaded PNGs. Limit only this extra decode step (SPEC 5.8(5)).
+  const check = `(async () => {
+    const images = Array.from(document.querySelectorAll('[data-vivliostyle-page-container] img'));
+    for (const image of images) {
+      if (!image.complete && image.loading === 'lazy') image.loading = 'eager';
+    }
+    if (!images.every(image => image.complete)) return false;
+    if (images.length) {
+      await Promise.race([
+        Promise.all(images.map(image => image.decode().catch(() => {}))),
+        new Promise(resolve => setTimeout(resolve, 250))
+      ]);
+    }
+    return true;
+  })()`;
+  await waitUntil(
+    async () => (await webview.executeJavaScript(check)) === true,
+    { timeoutMs: context.settings.printTimeoutMs, signal: context.signal, label: "page images" },
+  );
 }
 
-function once(
-  target: HTMLElement,
-  event: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<void> {
+interface LoadFailureEvent extends Event {
+  isMainFrame?: boolean;
+  errorCode?: number;
+  errorDescription?: string;
+}
+
+function loadFailure(event: LoadFailureEvent): string | null {
+  // -3 is ABORTED, which a normal in-page navigation also reports.
+  if (event.errorCode === -3) return null;
+  return `${event.errorDescription ?? "load failed"} (${event.errorCode})`;
+}
+
+function loadPage(webview: WebviewTag, url: string, context: BuildContext): Promise<void> {
+  const { signal } = context;
+  throwIfAborted(signal);
   return new Promise((resolve, reject) => {
     const cleanup = () => {
-      target.removeEventListener(event, onEvent);
+      webview.removeEventListener("dom-ready", onReady);
+      webview.removeEventListener("did-fail-load", onFailure);
       signal?.removeEventListener("abort", onAbort);
       window.clearTimeout(timer);
     };
-    const onEvent = () => {
+    const onReady = () => {
       cleanup();
       resolve();
+    };
+    const onFailure = (event: LoadFailureEvent) => {
+      const message = loadFailure(event);
+      if (!message || event.isMainFrame === false) return;
+      cleanup();
+      reject(new Error(message));
     };
     const onAbort = () => {
       cleanup();
@@ -331,10 +347,19 @@ function once(
     };
     const timer = window.setTimeout(() => {
       cleanup();
-      reject(new Error(`timed out waiting for ${event}`));
-    }, timeoutMs);
+      reject(new Error("timed out waiting for dom-ready"));
+    }, context.settings.printTimeoutMs);
 
-    target.addEventListener(event, onEvent, { once: true });
+    // The initial attachment and later src changes can both start a load.
+    webview.addEventListener("dom-ready", onReady);
+    webview.addEventListener("did-fail-load", onFailure);
     signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      webview.src = url;
+      if (!webview.isConnected) document.body.appendChild(webview);
+    } catch (error) {
+      cleanup();
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }

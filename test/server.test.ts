@@ -56,16 +56,28 @@ function check(label: string, ok: boolean, detail?: string): void {
 }
 
 async function main(): Promise<void> {
-  const vault = fs.mkdtempSync(path.join(os.tmpdir(), "vivlio-vault-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vivlio-server-"));
+  const vault = path.join(root, "vault");
+  fs.mkdirSync(vault);
   fs.writeFileSync(path.join(vault, "note.md"), "hello vault");
   fs.mkdirSync(path.join(vault, "sub"));
   fs.writeFileSync(path.join(vault, "sub", "fig.txt"), "figure");
 
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "vivlio-outside-"));
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside, "secret.txt"), "should never be served");
 
+  // Model /tmp -> /private/tmp even on systems with a physical temp directory.
+  // Directory junctions need no special privileges on Windows.
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  const vaultLink = path.join(root, "vault-link");
+  const outsideLink = path.join(root, "outside-link");
+  fs.symlinkSync(vault, vaultLink, linkType);
+  fs.symlinkSync(outside, outsideLink, linkType);
+  fs.symlinkSync(outside, path.join(vault, "escape"), linkType);
+
   const server = new PreviewServer();
-  await server.start({ vaultRoot: vault });
+  await server.start({ vaultRoot: vaultLink });
 
   const workspace = new Workspace("book");
   workspace.putText("index.html", "<p>generated</p>");
@@ -83,7 +95,9 @@ async function main(): Promise<void> {
   );
 
   const vaultFile = await get(`${base}/vault/sub/fig.txt`);
-  check("serves a vault file", vaultFile.body === "figure", vaultFile.body);
+  check("serves a file under a linked vault root", vaultFile.body === "figure", vaultFile.body);
+  const linkedEscape = await get(`${base}/vault/escape/secret.txt`);
+  check("refuses a link out of the vault", linkedEscape.status === 404);
 
   const badToken = await get(
     `http://127.0.0.1:${port}/s/${"0".repeat(32)}/vault/note.md`,
@@ -109,20 +123,31 @@ async function main(): Promise<void> {
   workspace.addAsset({
     publicPath: "assets/secret.txt",
     kind: "absolute",
-    absolutePath: path.join(outside, "secret.txt"),
+    absolutePath: path.join(outsideLink, "secret.txt"),
     mime: "text/plain",
     label: "secret",
   });
   const denied = await get(`${base}/w/book/assets/secret.txt`);
   check("unlisted outside root is refused", denied.status === 404, String(denied.status));
 
-  workspace.extraRoots.add(outside);
+  workspace.extraRoots.add(path.join(root, "missing"));
+  workspace.extraRoots.add(outsideLink);
   const allowed = await get(`${base}/w/book/assets/secret.txt`);
   check(
-    "explicitly allowed root is served",
+    "explicitly allowed linked root is served",
     allowed.body === "should never be served",
     `${allowed.status} ${allowed.body}`,
   );
+  check("workspace roots do not extend the vault", (await get(`${base}/vault/escape/secret.txt`)).status === 404);
+  workspace.addAsset({
+    publicPath: "assets/escape.txt",
+    kind: "vault",
+    vaultPath: "escape/secret.txt",
+    mime: "text/plain",
+    label: "escape",
+  });
+  const escapedAsset = await get(`${base}/w/book/assets/escape.txt`);
+  check("a vault asset cannot follow a link into a font root", escapedAsset.status === 404);
 
   // The viewer resolves `src` as written: a percent-encoded URL becomes a
   // relative path under the viewer's own directory, 404s, and leaves the
@@ -206,23 +231,24 @@ async function main(): Promise<void> {
   );
 
   await server.stop();
+  fs.rmSync(root, { recursive: true, force: true });
   const afterStop = await get(`${base}/w/book/index.html`).catch(() => null);
   check("nothing is listening after stop", afterStop === null);
 
   let failed = 0;
   for (const result of checks) {
     if (!result.ok) failed += 1;
-    console.log(
+    process.stdout.write(
       `${result.ok ? "ok  " : "FAIL"} ${result.label}${
         result.detail && !result.ok ? `\n     ${result.detail}` : ""
-      }`,
+      }\n`,
     );
   }
   if (failed > 0) {
     console.error(`\n${failed} check(s) failed`);
     process.exit(1);
   }
-  console.log("\nall checks passed");
+  process.stdout.write("\nall checks passed\n");
 }
 
 void main();

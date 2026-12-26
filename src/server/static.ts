@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as http from "http";
 import type { Socket } from "net";
 import { Workspace } from "../build/workspace";
-import { isInside, joinPosix, mimeType, normalizeAbsolute } from "../util/paths";
+import { isInside, joinPosix, mimeType } from "../util/paths";
 import { log } from "../util/log";
 import { themeAssets, viewerAssets } from "../vendor/assets";
 import { CFI_PARAM, EPAGE_PARAM, withKeepPageScript } from "./keepPage";
@@ -41,7 +41,6 @@ export class PreviewServer {
   private token = "";
   private port = 0;
   private vaultRoot = "";
-  private options: ServerOptions | null = null;
 
   get running(): boolean {
     return this.server !== null;
@@ -59,8 +58,9 @@ export class PreviewServer {
 
   async start(options: ServerOptions): Promise<void> {
     if (this.server) return;
-    this.options = options;
-    this.vaultRoot = normalizeAbsolute(options.vaultRoot);
+    // Compare real paths on both sides, including when a parent is a link
+    // (e.g. /var -> /private/var on macOS).
+    this.vaultRoot = await fs.promises.realpath(options.vaultRoot);
     this.token = randomBytes(16).toString("hex");
 
     const server = http.createServer((req, res) => {
@@ -275,9 +275,10 @@ export class PreviewServer {
       }
       const absolute =
         asset.kind === "vault"
-          ? `${this.vaultRootRaw()}/${asset.vaultPath}`
+          ? `${this.vaultRoot}/${asset.vaultPath}`
           : (asset.absolutePath ?? "");
-      await this.streamFile(res, req, absolute, asset.mime, workspace);
+      const extraRoots = asset.kind === "absolute" ? workspace.extraRoots : undefined;
+      await this.streamFile(res, req, absolute, asset.mime, extraRoots);
       return;
     }
 
@@ -294,11 +295,17 @@ export class PreviewServer {
       notFound(res);
       return;
     }
-    await this.streamFile(res, req, `${this.vaultRootRaw()}/${relative}`, mimeType(relative));
+    await this.streamFile(res, req, `${this.vaultRoot}/${relative}`, mimeType(relative));
   }
 
-  private vaultRootRaw(): string {
-    return this.options?.vaultRoot ?? "";
+  private async isAllowed(real: string, extraRoots?: ReadonlySet<string>): Promise<boolean> {
+    if (isInside(this.vaultRoot, real)) return true;
+    // Font roots are added as the book is built, after workspace registration.
+    for (const root of extraRoots ?? []) {
+      const resolved = await fs.promises.realpath(root).catch(() => null);
+      if (resolved && isInside(resolved, real)) return true;
+    }
+    return false;
   }
 
   /** Defence 5: the resolved path must sit under an allowed root. */
@@ -307,7 +314,7 @@ export class PreviewServer {
     req: http.IncomingMessage,
     absolute: string,
     mime: string,
-    workspace?: Workspace,
+    extraRoots?: ReadonlySet<string>,
   ): Promise<void> {
     if (!absolute) {
       notFound(res);
@@ -321,8 +328,7 @@ export class PreviewServer {
       return;
     }
 
-    const roots = [this.vaultRoot, ...(workspace?.extraRoots ?? [])];
-    if (!roots.some((root) => isInside(root, real))) {
+    if (!(await this.isAllowed(real, extraRoots))) {
       notFound(res);
       return;
     }

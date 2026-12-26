@@ -54,7 +54,25 @@ export function electron(): ElectronModule | null {
 }
 
 export function remote(): ElectronRemote | null {
-  return electron()?.remote ?? null;
+  try {
+    // Newer hosts may expose the separate module instead of electron.remote.
+    return (
+      electron()?.remote ??
+      (window.require?.("@electron/remote") as ElectronRemote | undefined) ??
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** The module can load even when the host denies access to a particular API. */
+export function remoteApi<K extends keyof ElectronRemote>(name: K): ElectronRemote[K] | null {
+  try {
+    return remote()?.[name] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function showSaveDialog(options: {
@@ -62,7 +80,7 @@ export async function showSaveDialog(options: {
   defaultPath: string;
   extension: string;
 }): Promise<string | null> {
-  const dialog = remote()?.dialog;
+  const dialog = remoteApi("dialog");
   if (!dialog) return null;
   const result = await dialog.showSaveDialog({
     title: options.title,
@@ -73,13 +91,13 @@ export async function showSaveDialog(options: {
 }
 
 export async function openPath(path: string): Promise<void> {
-  const shell = remote()?.shell ?? electron()?.shell;
+  const shell = remoteApi("shell") ?? electron()?.shell;
   await shell?.openPath(path);
 }
 
 /** Reveal a file in Explorer / Finder, selected. */
 export function showInFolder(path: string): void {
-  const shell = remote()?.shell ?? electron()?.shell;
+  const shell = remoteApi("shell") ?? electron()?.shell;
   shell?.showItemInFolder(path);
 }
 

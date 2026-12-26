@@ -13,6 +13,11 @@ export default defineConfig([
     rules: { "obsidianmd/prefer-create-el": "off" },
   },
   {
+    // This Node test installs the webview fixture before a window exists.
+    files: ["test/pdf.test.ts"],
+    rules: { "obsidianmd/no-global-this": "off" },
+  },
+  {
     languageOptions: {
       parserOptions: {
         projectService: { allowDefaultProject: ["eslint.config.*"] },
